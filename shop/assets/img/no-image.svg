@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" role="img" aria-label="ไม่มีรูปสินค้า">
+  <rect width="400" height="300" fill="#eef1f7"/>
+  <g fill="none" stroke="#9aa5bd" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="130" y="85" width="140" height="95" rx="8"/>
+    <path d="M165 215h70M200 180v35"/>
+  </g>
+  <text x="200" y="260" text-anchor="middle" font-family="Tahoma, Arial, sans-serif" font-size="20" fill="#7d889f">ไม่มีรูปสินค้า</text>
+</svg>

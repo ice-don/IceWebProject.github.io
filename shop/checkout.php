@@ -1,0 +1,167 @@
+<?php
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/pc_lib.php';
+
+$user  = require_login();
+$lines = cart_lines();
+if (!$lines) {
+    flash('warning', 'ตะกร้าสินค้าว่างเปล่า');
+    redirect('cart.php');
+}
+
+$subtotal = (float)array_sum(array_column($lines, 'total'));
+$shipping = shipping_for($subtotal);
+$total    = $subtotal + $shipping;
+
+$form = [
+    'ship_name'    => (string)($user['user_fullname'] ?: $user['user_name']),
+    'ship_tel'     => (string)$user['user_tel'],
+    'ship_address' => (string)$user['user_address'],
+];
+$errors = [];
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_check();
+    foreach ($form as $k => $_) {
+        $form[$k] = trim((string)($_POST[$k] ?? ''));
+    }
+    if ($form['ship_name'] === '')                                $errors[] = 'กรุณากรอกชื่อผู้รับ';
+    if (!preg_match('/^[0-9+\-\s]{8,20}$/', $form['ship_tel']))   $errors[] = 'กรุณากรอกเบอร์โทรศัพท์ให้ถูกต้อง';
+    if (mb_strlen($form['ship_address']) < 10)                    $errors[] = 'กรุณากรอกที่อยู่จัดส่งให้ครบถ้วน';
+
+    [$attachError, $attach] = pc_attach_read((int)$user['user_id']);
+    if ($attachError !== null) $errors[] = $attachError;
+
+    if (!$errors) {
+        $db = db();
+        $db->begin_transaction();
+        try {
+            // lock the product rows so two buyers can't take the same last item
+            $ids = array_map(fn($l) => (int)$l['p']['pro_id'], $lines);
+            $ph  = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $db->prepare("SELECT pro_id,pro_name,pro_price,pro_stock,is_active FROM product WHERE pro_id IN ($ph) FOR UPDATE");
+            $stmt->bind_param(str_repeat('i', count($ids)), ...$ids);
+            $stmt->execute();
+            $fresh = [];
+            foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $r) {
+                $fresh[(int)$r['pro_id']] = $r;
+            }
+            $stmt->close();
+
+            $subtotal = 0.0;
+            foreach ($lines as $l) {
+                $pid = (int)$l['p']['pro_id'];
+                $r   = $fresh[$pid] ?? null;
+                if ($r === null || !(int)$r['is_active']) {
+                    throw new RuntimeException('สินค้า "' . $l['p']['pro_name'] . '" ไม่มีจำหน่ายแล้ว');
+                }
+                if ((int)$r['pro_stock'] < $l['qty']) {
+                    throw new RuntimeException('สินค้า "' . $r['pro_name'] . '" เหลือ ' . (int)$r['pro_stock'] . ' ชิ้น (ต้องการ ' . $l['qty'] . ')');
+                }
+                $subtotal += (float)$r['pro_price'] * $l['qty'];
+            }
+            $shipping = shipping_for($subtotal);
+            $total    = $subtotal + $shipping;
+
+            db_exec(
+                "INSERT INTO orders (user_id,order_total,shipping_fee,order_status,payment_method,ship_name,ship_tel,ship_address)
+                 VALUES (?,?,?, 'pending','bank_transfer',?,?,?)",
+                'iddsss',
+                [(int)$user['user_id'], $total, $shipping, $form['ship_name'], $form['ship_tel'], $form['ship_address']]
+            );
+            $orderId = (int)$db->insert_id;
+
+            foreach ($lines as $l) {
+                $pid = (int)$l['p']['pro_id'];
+                $r   = $fresh[$pid];
+                db_exec(
+                    'INSERT INTO order_detail (order_id,pro_id,pro_name,price_per_unit,qty) VALUES (?,?,?,?,?)',
+                    'iisdi',
+                    [$orderId, $pid, $r['pro_name'], (float)$r['pro_price'], $l['qty']]
+                );
+                db_exec('UPDATE product SET pro_stock=pro_stock-? WHERE pro_id=?', 'ii', [$l['qty'], $pid]);
+            }
+
+            pc_order_attach($orderId, $lines);
+            pc_attach_save($orderId, $attach);
+
+            // remember address on the profile for next time
+            db_exec('UPDATE shop_user SET user_tel=?, user_address=? WHERE user_id=?', 'ssi', [$form['ship_tel'], $form['ship_address'], (int)$user['user_id']]);
+
+            $db->commit();
+            $_SESSION['cart'] = [];
+            unset($_SESSION['pc_cart']);
+            flash('success', 'สร้างคำสั่งซื้อเลขที่ #' . $orderId . ' แล้ว กรุณาชำระเงินและแนบสลิป');
+            redirect('payment.php?id=' . $orderId);
+        } catch (RuntimeException $e) {
+            $db->rollback();
+            $errors[] = $e->getMessage();
+            $lines = cart_lines();
+            if (!$lines) {
+                redirect('cart.php');
+            }
+        } catch (Throwable $e) {
+            $db->rollback();
+            error_log('checkout failed: ' . $e->getMessage());
+            $errors[] = 'เกิดข้อผิดพลาดในการสร้างคำสั่งซื้อ กรุณาลองใหม่อีกครั้ง';
+        }
+    }
+}
+
+$page_title = 'ชำระเงิน – ' . SHOP_NAME;
+require __DIR__ . '/includes/header.php';
+?>
+<h1 class="h3 mb-3"><i class="bi bi-credit-card me-2"></i>ยืนยันคำสั่งซื้อ</h1>
+
+<?php if ($errors): ?>
+  <div class="alert alert-danger"><ul class="mb-0 ps-3"><?php foreach ($errors as $m): ?><li><?= e($m) ?></li><?php endforeach; ?></ul></div>
+<?php endif; ?>
+
+<div class="row g-4">
+  <div class="col-lg-7">
+    <form method="post" enctype="multipart/form-data" class="panel" novalidate>
+      <?= csrf_field() ?>
+      <h2 class="h5 fw-bold mb-3">ที่อยู่จัดส่ง</h2>
+      <div class="mb-3">
+        <label class="form-label" for="ship_name">ชื่อผู้รับ *</label>
+        <input class="form-control" id="ship_name" name="ship_name" value="<?= e($form['ship_name']) ?>" required maxlength="255">
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="ship_tel">เบอร์โทรศัพท์ *</label>
+        <input class="form-control" id="ship_tel" name="ship_tel" value="<?= e($form['ship_tel']) ?>" required maxlength="20" inputmode="tel">
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="ship_address">ที่อยู่ *</label>
+        <textarea class="form-control" id="ship_address" name="ship_address" rows="4" required placeholder="บ้านเลขที่ ถนน ตำบล อำเภอ จังหวัด รหัสไปรษณีย์"><?= e($form['ship_address']) ?></textarea>
+      </div>
+      <h2 class="h5 fw-bold mt-4">วิธีชำระเงิน</h2>
+      <div class="form-check mb-3">
+        <input class="form-check-input" type="radio" checked id="pm1">
+        <label class="form-check-label" for="pm1">โอนเงินผ่านธนาคาร (แนบสลิปหลังสั่งซื้อ)</label>
+      </div>
+      <h2 class="h5 fw-bold mt-4"><i class="bi bi-paperclip me-1"></i>แนบสเปคที่จัด (ไม่บังคับ)</h2>
+      <?= pc_attach_fields((int)$user['user_id']) ?>
+      <button class="btn btn-success btn-lg w-100" type="submit">ยืนยันสั่งซื้อ (<?= money($total) ?> บาท)</button>
+    </form>
+  </div>
+
+  <div class="col-lg-5">
+    <div class="panel">
+      <h2 class="h5 fw-bold">รายการสินค้า</h2>
+      <?php foreach ($lines as $l): ?>
+        <div class="d-flex gap-2 align-items-center py-2 border-bottom">
+          <img class="cart-img" style="width:52px;height:52px" src="<?= e(img_url($l['p']['pro_img'])) ?>" alt="">
+          <div class="flex-grow-1 small"><?= e($l['p']['pro_name']) ?><div class="text-muted">x <?= $l['qty'] ?></div></div>
+          <div class="fw-semibold"><?= money($l['total']) ?></div>
+        </div>
+      <?php endforeach; ?>
+      <div class="d-flex justify-content-between mt-3"><span>ราคาสินค้า</span><span><?= money($subtotal) ?></span></div>
+      <div class="d-flex justify-content-between"><span>ค่าจัดส่ง</span><span><?= $shipping > 0 ? money($shipping) : 'ฟรี' ?></span></div>
+      <hr>
+      <div class="d-flex justify-content-between fs-5 fw-bold text-danger"><span>ยอดรวม</span><span><?= money($total) ?> บาท</span></div>
+      <a href="cart.php" class="small">← กลับไปแก้ไขตะกร้า</a>
+    </div>
+  </div>
+</div>
+
+<?php require __DIR__ . '/includes/footer.php'; ?>
